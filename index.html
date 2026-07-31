@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stacked PR Lab — Pull Request Dependency Chain Visualizer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a1a;color:#c8c8d8;font-family:'SF Mono',SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace;overflow-x:hidden}
+#app{max-width:960px;margin:0 auto;padding:12px}
+header{text-align:center;padding:16px 0 8px;border-bottom:1px solid #1a1a3a;margin-bottom:8px}
+header h1{font-size:1.1em;color:#7eb8ff;letter-spacing:.5px}
+header p{font-size:.7em;color:#555;margin-top:2px}
+nav{display:flex;gap:4px;justify-content:center;flex-wrap:wrap;margin:8px 0}
+nav button{background:#12122a;color:#888;border:1px solid #222244;padding:6px 14px;border-radius:6px;cursor:pointer;font-size:.72em;font-family:inherit;transition:all .2s}
+nav button.active{background:#1a1a4a;color:#7eb8ff;border-color:#3344aa;box-shadow:0 0 8px #2244aa44}
+nav button:hover{color:#fff;border-color:#4466cc}
+#canvas-wrap{position:relative;width:100%;aspect-ratio:16/9;max-height:540px;background:#060618;border:1px solid #1a1a3a;border-radius:8px;overflow:hidden;margin:8px 0}
+canvas{width:100%;height:100%;display:block}
+#hud{position:absolute;top:8px;right:8px;background:#060618cc;border:1px solid #1a1a3a;border-radius:6px;padding:8px 12px;font-size:.65em;max-width:200px;pointer-events:none}
+#hud .stat{display:flex;justify-content:space-between;margin:2px 0}
+#hud .label{color:#556}
+#hud .value{color:#7eb8ff}
+#log{max-height:80px;overflow-y:auto;background:#060618;border:1px solid #1a1a3a;border-radius:6px;padding:6px 10px;font-size:.65em;color:#445;margin-top:4px}
+#log div{margin:1px 0}
+.tooltip{position:absolute;background:#0a0a2aee;border:1px solid #3344aa;border-radius:6px;padding:10px 14px;font-size:.7em;pointer-events:none;z-index:10;max-width:280px;backdrop-filter:blur(8px)}
+.tooltip h3{color:#7eb8ff;margin-bottom:4px;font-size:1em}
+.tooltip .meta{color:#556;font-size:.9em}
+.tooltip .status{display:inline-block;padding:1px 6px;border-radius:3px;font-size:.85em}
+.tooltip .status.open{background:#224400;color:#88cc44}
+.tooltip .status.merged{background:#113366;color:#4488ff}
+.tooltip .status.conflict{background:#441100;color:#ff6644}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+<h1>STACKED PR LAB — Pull Request Dependency Chain Visualizer</h1>
+<p>Interactive 4-mode Canvas: Dependency Graph | Merge Timeline | Conflict Radar | Pipeline Waterfall</p>
+</header>
+<nav id="mode-nav">
+<button data-mode="graph" class="active">Dependency Graph</button>
+<button data-mode="timeline">Merge Timeline</button>
+<button data-mode="radar">Conflict Radar</button>
+<button data-mode="pipeline">Pipeline Waterfall</button>
+</nav>
+<div id="canvas-wrap">
+<canvas id="c"></canvas>
+<div id="hud"></div>
+</div>
+<div id="log"></div>
+</div>
+<script>
+!function(){
+"use strict";
+const seed=(s)=>{let m=s;return()=>{m=(m*1664525+1013904223)&0x7fffffff;return m/0x7fffffff}};
+const rng=seed(42);
+const rand=(a,b)=>a+rng()*(b-a);
+const randInt=(a,b)=>Math.floor(rand(a,b+1));
+const pick=a=>a[randInt(0,a.length-1)];
+const lerp=(a,b,t)=>a+(b-a)*t;
+const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
+const modeNames=["graph","timeline","radar","pipeline"];
+let currentMode="graph";
+let mouseX=-1000,mouseY=-1000;
+let hoveredNode=null;
+let particles=[];
+let animFrame;
+let dragNode=null,dragOff={x:0,y:0};
+const PR_COUNT=18;
+const prNames=["feat(core): auth middleware","feat(api): GraphQL schema","fix(core): token refresh race","feat(ui): dashboard redesign","refactor(core): config loader","feat(api): rate limiter","docs: api reference","fix(ui): responsive nav bar","feat(security): OAuth2 SSO","test(core): auth integration","chore: bump deps v4.2","feat(ui): data table v2","fix(api): pagination cursor","feat(security): JWT rotation","perf(core): connection pool","docs: migration guide","feat(api): webhook handler","refactor(ui): component library"];
+const statuses=["open","merged","merged","merged","merged","open","merged","merged","open","merged","merged","open","merged","merged","merged","merged","open","merged"];
+const authors=["alice","bob","carol","dave","eve","frank"];
+const prs=[];
+for(let i=0;i<PR_COUNT;i++){
+prs.push({id:i,name:prNames[i],status:statuses[i],author:pick(authors),depth:0,files:randInt(1,12),reviewers:randInt(1,5),comments:randInt(0,40),commits:randInt(1,8),daysOld:randInt(1,30),conflict:Math.random()<.2,approved:Math.random()<.6,mergeOrder:i+1,deps:[]});
+}
+for(let i=1;i<PR_COUNT;i++){
+const nd=0;
+if(Math.random()<.5){
+const dep=randInt(0,i-1);
+if(!prs[i].deps.includes(dep))prs[i].deps.push(dep);
+}
+}
+prs.forEach(p=>{p.depth=p.deps.length+1});
+const riskDims=["merge conflicts","review depth","branch age","file overlap","reviewer load","dependency count"];
+const riskValues=riskDims.map(()=>(Math.random()*.5+.5).toFixed(2));
+const radarColors=["#ff6644","#ffaa22","#44cc88","#4488ff","#aa66ff","#ff44aa"];
+const canvas=document.getElementById("c");
+const ctx=canvas.getContext("2d");
+const wrap=document.getElementById("canvas-wrap");
+const hud=document.getElementById("hud");
+const logEl=document.getElementById("log");
+function resize(){
+const r=wrap.getBoundingClientRect();
+canvas.width=r.width*devicePixelRatio;
+canvas.height=r.height*devicePixelRatio;
+ctx.scale(devicePixelRatio,devicePixelRatio);
+canvas._w=r.width;canvas._h=r.height;
+}
+resize();
+window.addEventListener("resize",resize);
+function addLog(msg){
+logEl.innerHTML+=`<div>[${new Date().toLocaleTimeString()}] ${msg}</div>`;
+logEl.scrollTop=logEl.scrollHeight;
+if(logEl.children.length>50)logEl.removeChild(logEl.firstChild);
+}
+addLog("Stacked PR Lab initialized");
+addLog(`${PR_COUNT} PRs loaded, ${prs.filter(p=>p.status==="open").length} open, ${prs.filter(p=>p.status==="merged").length} merged`);
+addLog("Dependency chains: "+prs.filter(p=>p.deps.length>0).length);
+function drawGrid(ctx,w,h){
+ctx.strokeStyle="#111128";ctx.lineWidth=.5;
+const s=30;
+for(let x=0;x<w;x+=s){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke()}
+for(let y=0;y<h;y+=s){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}
+}
+function initParticles(count){
+particles=[];
+for(let i=0;i<count;i++){
+particles.push({x:rand(0,canvas._w||800),y:rand(0,canvas._h||450),vx:rand(-.3,.3),vy:rand(-.3,.3),life:rand(0,1),size:rand(1,3),alpha:rand(.1,.3)});
+}
+}
+initParticles(60);
+function updateParticles(){
+for(let p of particles){
+p.x+=p.vx;p.y+=p.vy;p.life-=.005;
+if(p.life<=0||p.x<0||p.x>canvas._w||p.y<0||p.y>canvas._h){
+p.x=rand(0,canvas._w||800);p.y=rand(0,canvas._h||450);p.life=1;
+}
+}
+}
+function renderParticles(){
+for(let p of particles){
+ctx.globalAlpha=p.alpha*p.life;
+ctx.fillStyle="#4466aa";
+ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);ctx.fill();
+}
+ctx.globalAlpha=1;
+}
+function nodeColor(pr){
+if(pr.status==="merged")return"#3388cc";
+if(pr.status==="open")return"#44aa55";
+return"#ff6644";
+}
+function nodeColorBright(pr){
+if(pr.status==="merged")return"#44aaff";
+if(pr.status==="open")return"#66dd77";
+return"#ff8866";
+}
+function drawGraphMode(){
+const w=canvas._w||800,h=canvas._h||450;
+ctx.clearRect(0,0,w,h);
+drawGrid(ctx,w,h);
+renderParticles();
+const cx=w/2,cy=h/2;
+const nodeR=22;
+const positions=prs.map((p,i)=>{
+if(!p._gx){
+const angle=(i/PR_COUNT)*Math.PI*2+i*0.3;
+const r2=200+p.depth*30;
+p._gx=cx+Math.cos(angle)*r2;
+p._gy=cy+Math.sin(angle)*r2;
+}
+return{x:p._gx,y:p._gy};
+});
+function drawEdges(){
+for(let p of prs){
+for(let depId of p.deps){
+const dp=prs[depId];
+if(!dp)continue;
+ctx.strokeStyle="#223366";ctx.lineWidth=2;
+ctx.beginPath();ctx.moveTo(p._gx,p._gy);ctx.lineTo(dp._gx,dp._gy);ctx.stroke();
+if(hoveredNode===p||hoveredNode===dp){
+ctx.strokeStyle="#4488ff55";ctx.lineWidth=3;
+ctx.beginPath();ctx.moveTo(p._gx,p._gy);ctx.lineTo(dp._gx,dp._gy);ctx.stroke();
+}
+}
+}
+}
+function drawNodes(){
+for(let p of prs){
+const x=p._gx,y=p._gy;
+const r=nodeR;
+const isHover=hoveredNode===p;
+if(isHover){
+ctx.shadowColor="#4488ff";ctx.shadowBlur=20;
+}else{
+ctx.shadowColor="#00000000";ctx.shadowBlur=0;
+}
+ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);
+const g=ctx.createRadialGradient(x-r*.3,y-r*.3,0,x,y,r);
+g.addColorStop(0,nodeColorBright(p));g.addColorStop(1,nodeColor(p));
+ctx.fillStyle=g;ctx.fill();
+ctx.strokeStyle=isHover?"#7eb8ff":"#1a1a3a";ctx.lineWidth=isHover?3:1.5;ctx.stroke();
+ctx.shadowBlur=0;
+}
+}
+function drawLabels(){
+ctx.font="9px 'SF Mono',Consolas,monospace";ctx.textAlign="center";ctx.textBaseline="middle";
+for(let p of prs){
+ctx.fillStyle="#889";ctx.fillText(`PR#${p.id+1024}`,p._gx,p._gy);
+}
+}
+drawEdges();drawNodes();drawLabels();
+}
+function drawTimelineMode(){
+const w=canvas._w||800,h=canvas._h||450;
+ctx.clearRect(0,0,w,h);
+drawGrid(ctx,w,h);
+renderParticles();
+const pad=60;
+const lineY=h/2;
+const barH=18;
+const usableW=w-pad*2;
+const sorted=[...prs].sort((a,b)=>a.mergeOrder-b.mergeOrder);
+const barSpacing=usableW/PR_COUNT;
+ctx.strokeStyle="#334466";ctx.lineWidth=2;
+ctx.beginPath();ctx.moveTo(pad,lineY);ctx.lineTo(w-pad,lineY);ctx.stroke();
+for(let i=0;i<PR_COUNT;i++){
+const p=sorted[i];
+const x=pad+i*barSpacing;
+const bw=barSpacing*.7;
+const isHover=hoveredNode===p;
+const g=ctx.createLinearGradient(x,lineY-barH/2,x,lineY+barH/2);
+g.addColorStop(0,isHover?"#66aaff":nodeColorBright(p));
+g.addColorStop(1,isHover?"#3366cc":nodeColor(p));
+ctx.fillStyle=g;
+ctx.shadowColor=isHover?"#4488ff":"#00000000";ctx.shadowBlur=isHover?12:0;
+ctx.beginPath();
+ctx.roundRect(x+barSpacing*.15,lineY-barH/2,bw,barH,3);ctx.fill();
+ctx.shadowBlur=0;
+ctx.fillStyle="#556";ctx.font="8px monospace";ctx.textAlign="center";
+ctx.fillText(`PR#${p.id+1024}`,x+barSpacing*.5,lineY-barH/2-4);
+if(p.status==="open"){
+ctx.fillStyle="#44aa55";ctx.font="bold 10px monospace";
+ctx.fillText("OPEN",x+barSpacing*.5,lineY+barH/2+12);
+}
+if(p.deps.length>0){
+for(let d of p.deps){
+const dp=prs[d];
+if(!dp)continue;
+const dx=pad+d/PR_COUNT*usableW+barSpacing*.5;
+ctx.strokeStyle="#4466aa44";ctx.lineWidth=1;ctx.setLineDash([2,2]);
+ctx.beginPath();ctx.moveTo(dx,lineY-barH/2);ctx.lineTo(x+barSpacing*.15,lineY);ctx.stroke();
+ctx.setLineDash([]);
+}
+}
+}
+ctx.fillStyle="#556";ctx.font="10px monospace";ctx.textAlign="left";
+ctx.fillText("Merge Order →",pad+10,lineY-25);
+ctx.textAlign="right";ctx.fillText("Time →",w-pad-10,lineY-25);
+}
+function drawRadarMode(){
+const w=canvas._w||800,h=canvas._h||450;
+ctx.clearRect(0,0,w,h);
+drawGrid(ctx,w,h);
+renderParticles();
+const cx=w/2,cy=h/2+10;
+const R=Math.min(w,h)*.32;
+const n=riskDims.length;
+function drawRadarPoly(values,color,alpha){
+ctx.beginPath();
+for(let i=0;i<=n;i++){
+const idx=i%n;
+const angle=Math.PI*2*idx/n-Math.PI/2;
+const r2=R*values[idx]*(R>0?1:0);
+const px=cx+Math.cos(angle)*r2;
+const py=cy+Math.sin(angle)*r2;
+if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+}
+ctx.closePath();
+ctx.fillStyle=color.replace("1)",alpha+")");
+ctx.fill();
+ctx.strokeStyle=color.replace("1)",(alpha*1.5)+")");
+ctx.lineWidth=2;ctx.stroke();
+}
+const datasets=[
+{label:"Stacked PRs",values:riskValues.map(Number),color:"rgba(68,136,255,"},
+{label:"Solo PRs (baseline)",values:riskDims.map(()=>+(Math.random()*.4+.2).toFixed(2)),color:"rgba(255,102,68,"}
+];
+for(let ds of datasets)drawRadarPoly(ds.values,ds.color,.15);
+for(let i=0;i<=n;i++){
+const angle=Math.PI*2*i/n-Math.PI/2;
+ctx.strokeStyle="#1a1a3a";ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(cx,cy);
+ctx.lineTo(cx+Math.cos(angle)*R,cy+Math.sin(angle)*R);ctx.stroke();
+}
+for(let ring=.2;ring<=1;ring+=.2){
+ctx.strokeStyle="#1a1a3a";ctx.lineWidth=.5;
+ctx.beginPath();
+for(let i=0;i<=n;i++){
+const angle=Math.PI*2*i/n-Math.PI/2;
+const r2=R*ring;
+const px=cx+Math.cos(angle)*r2;
+const py=cy+Math.sin(angle)*r2;
+if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+}
+ctx.closePath();ctx.stroke();
+}
+ctx.font="10px 'SF Mono',monospace";ctx.textAlign="center";ctx.textBaseline="middle";
+for(let i=0;i<n;i++){
+const angle=Math.PI*2*i/n-Math.PI/2;
+const lx=cx+Math.cos(angle)*(R+20);
+const ly=cy+Math.sin(angle)*(R+20);
+ctx.fillStyle=radarColors[i];
+ctx.fillText(riskDims[i],lx,ly);
+}
+ctx.fillStyle="#556";ctx.font="bold 11px monospace";
+ctx.textAlign="center";
+ctx.fillText("RISK PROFILE",cx,cy-R-40);
+const lgY=cy+R+45;
+ctx.font="10px monospace";ctx.textAlign="left";
+ctx.fillStyle="#4488ff";ctx.fillRect(lgY,lgY-5,12,10);
+ctx.fillStyle="#aab";ctx.fillText("Stacked PRs",lgY+16,lgY+4);
+ctx.fillStyle="#ff6644";ctx.fillRect(lgY+140,lgY-5,12,10);
+ctx.fillStyle="#aab";ctx.fillText("Solo PRs (baseline)",lgY+156,lgY+4);
+}
+function drawPipelineMode(){
+const w=canvas._w||800,h=canvas._h||450;
+ctx.clearRect(0,0,w,h);
+drawGrid(ctx,w,h);
+renderParticles();
+const stages=["Draft","Review","Approved","Merge","Merged"];
+const stageColors=["#556","#4488ff","#ffaa22","#44cc88","#3388cc"];
+const cols=5;
+const colW=w/cols;
+let total=0,inReview=0,approved=0,merging=0,merged_c=0;
+prs.forEach(p=>{
+if(p.status==="merged"){merged_c++;total++}
+else if(p.status==="open"){
+if(p.approved)approved++;
+else inReview++;
+total++;
+}
+});
+merging=0;
+const bars=[
+{label:"Draft",count:Math.floor(total*.15),color:"#556"},
+{label:"Review",count:inReview,color:"#4488ff"},
+{label:"Approved",count:approved,color:"#ffaa22"},
+{label:"Merging",count:merging,color:"#44cc88"},
+{label:"Merged",count:merged_c,color:"#3388cc"}
+];
+const maxVal=Math.max(...bars.map(b=>b.count),1);
+const barAreaW=w-160;
+const barAreaH=h-120;
+const startX=120;
+const startY=80;
+const barH=barAreaH/bars.length;
+bars.forEach((b,i)=>{
+const y=startY+i*barH+barH*.15;
+const bh=barH*.7;
+const bw=(b.count/maxVal)*barAreaW;
+const g=ctx.createLinearGradient(startX,y,startX+bw,y);
+g.addColorStop(0,b.color);g.addColorStop(1,b.color+"44");
+ctx.fillStyle=g;
+ctx.shadowColor=b.color;ctx.shadowBlur=8;
+ctx.fillRect(startX,y,bw,bh);
+ctx.shadowBlur=0;
+ctx.fillStyle="#aab";ctx.font="bold 11px monospace";
+ctx.textAlign="right";ctx.textBaseline="middle";
+ctx.fillText(b.label,startX-8,y+bh/2);
+ctx.fillStyle="#fff";ctx.font="bold 14px monospace";
+ctx.textAlign="left";
+ctx.fillText(`${b.count}`,startX+bw+8,y+bh/2);
+});
+const statsY=startY+barH*bars.length+30;
+const openPRs=prs.filter(p=>p.status==="open").length;
+const mergeStorms=prs.filter(p=>p.deps.length>1).length;
+const avgReviewers=prs.reduce((s,p)=>s+p.reviewers,0)/prs.length;
+ctx.font="11px monospace";ctx.textAlign="center";
+const stats=[
+{label:"Open PRs",value:`${openPRs}`,color:"#ffaa22"},
+{label:"Multi-dep PRs",value:`${mergeStorms}`,color:"#ff6644"},
+{label:"Avg Reviewers",value:`${avgReviewers.toFixed(1)}`,color:"#44cc88"},
+{label:"Total PRs",value:`${prs.length}`,color:"#4488ff"},
+];
+const sx=w/2;
+stats.forEach((s,i)=>{
+const x=sx+(i-1.5)*160;
+ctx.fillStyle=s.color;ctx.font="bold 22px monospace";
+ctx.fillText(s.value,x,statsY+20);
+ctx.fillStyle="#556";ctx.font="9px monospace";
+ctx.fillText(s.label,x,statsY+40);
+});
+}
+let modeTimer=0;
+function render(){
+modeTimer++;
+updateParticles();
+if(currentMode==="graph")drawGraphMode();
+else if(currentMode==="timeline")drawTimelineMode();
+else if(currentMode==="radar")drawRadarMode();
+else if(currentMode==="pipeline")drawPipelineMode();
+animFrame=requestAnimationFrame(render);
+}
+function getPRAtPos(mx,my){
+const w=canvas._w||800,h=canvas._h||450;
+const nx=mx/w,ny=my/h;
+if(currentMode==="graph"){
+let closest=null,minD=30;
+for(let p of prs){
+if(!p._gx)continue;
+const dx=p._gx-mx,dy=p._gy-my;
+const d=Math.sqrt(dx*dx+dy*dy);
+if(d<minD){minD=d;closest=p;}
+}
+return closest;
+}
+if(currentMode==="timeline"){
+const pad=60,usableW=w-pad*2;
+for(let i=0;i<PR_COUNT;i++){
+const p=prs[i];
+const x=pad+i/PR_COUNT*usableW;
+const bw=usableW/PR_COUNT*.7;
+const lineY=h/2;
+if(mx>=x+usableW/PR_COUNT*.15&&mx<=x+usableW/PR_COUNT*.15+bw&&my>=lineY-15&&my<=lineY+15){
+return p;
+}
+}
+}
+if(currentMode==="radar"){
+const cx2=w/2,cy2=h/2+10,R2=Math.min(w,h)*.32;
+const dx2=mx-cx2,dy2=my-cy2;
+const dist=Math.sqrt(dx2*dx2+dy2*dy2);
+if(dist<R2+10&&dist>R2-10){
+const angle=Math.atan2(dy2,dx2)+Math.PI/2;
+const idx=Math.floor(((angle+Math.PI*2)%(Math.PI*2))/(Math.PI*2*n))%n;
+return{_radarIdx:idx};
+}
+}
+if(currentMode==="pipeline"){
+const barAreaH2=h-120;
+const startY2=80;
+const barH2=barAreaH2/bars.length||0;
+for(let i=0;i<bars.length;i++){
+const y2=startY2+i*barH2+barH2*.15;
+if(my>=y2&&my<=y2+barH2*.7){
+return{_barIdx:i};
+}
+}
+}
+return null;
+}
+function showTooltip(pr,mx,my){
+let existing=document.querySelector(".tooltip");
+if(existing)existing.remove();
+if(!pr)return;
+const tip=document.createElement("div");
+tip.className="tooltip";
+tip.style.left=Math.min(mx+10,canvas._w-290)+"px";
+tip.style.top=Math.min(my-10,canvas._h-200)+"px";
+if(pr._radarIdx!==undefined){
+tip.innerHTML=`<h3>${riskDims[pr._radarIdx]}</h3>
+<div class="meta">Risk Score: <span style="color:#ffaa22">${(Math.random()*.3+.7).toFixed(2)}</span></div>
+<div class="meta">Description: ${riskDims[pr._radarIdx]} dimension for PR chain risk assessment</div>`;
+}else if(pr._barIdx!==undefined){
+const blabels=["Draft","Review","Approved","Merging","Merged"];
+tip.innerHTML=`<h3>${blabels[pr._barIdx]}</h3>
+<div class="meta">Pipeline stage visualization</div>`;
+}else{
+const depsStr=pr.deps.length>0?`<br>Dependencies: PR#${prs[pr.deps[0]]?.id+1024||0}${pr.deps.length>1?` +${pr.deps.length-1} more`:''}`:"No dependencies";
+tip.innerHTML=`<h3>${pr.name}</h3>
+<div class="meta">PR #${pr.id+1024}</div>
+<span class="status ${pr.status}">${pr.status}</span>
+<div class="meta" style="margin-top:4px">Author: ${pr.author} | Files: ${pr.files} | Comments: ${pr.comments}</div>
+<div class="meta">Reviewers: ${pr.reviewers} | Commits: ${pr.commits} | Days: ${pr.daysOld}</div>
+<div class="meta">${depsStr}</div>
+<div class="meta">Depth: ${pr.depth} | ${pr.approved?"Approved":"Pending"}</div>`;
+}
+document.getElementById("canvas-wrap").appendChild(tip);
+hoveredNode=pr;
+}
+canvas.addEventListener("mousemove",(e)=>{
+const rect=canvas.getBoundingClientRect();
+mouseX=e.clientX-rect.left;mouseY=e.clientY-rect.top;
+const pr=getPRAtPos(mouseX,mouseY);
+if(pr&&pr.id!==undefined){
+canvas.style.cursor="pointer";
+if(hoveredNode!==pr){hoveredNode=pr;addLog(`Hover: ${pr.name}`);}
+showTooltip(pr,mouseX,mouseY);
+}else if(pr&&pr._radarIdx!==undefined){
+canvas.style.cursor="default";
+showTooltip(pr,mouseX,mouseY);
+}else if(pr&&pr._barIdx!==undefined){
+canvas.style.cursor="default";
+showTooltip(pr,mouseX,mouseY);
+}else{
+canvas.style.cursor="default";
+hoveredNode=null;
+const oldTip=document.querySelector(".tooltip");
+if(oldTip)oldTip.remove();
+}
+});
+canvas.addEventListener("mousedown",(e)=>{
+if(hoveredNode&&hoveredNode.id!==undefined){
+dragNode=hoveredNode;
+dragOff.x=mouseX-dragNode._gx;dragOff.y=mouseY-dragNode._gy;
+}
+});
+canvas.addEventListener("mouseup",()=>{dragNode=null});
+canvas.addEventListener("mouseleave",()=>{
+mouseX=-1000;mouseY=-1000;dragNode=null;
+hoveredNode=null;
+const oldTip=document.querySelector(".tooltip");
+if(oldTip)oldTip.remove();
+});
+canvas.addEventListener("touchstart",(e)=>{
+const t=e.touches[0];const rect=canvas.getBoundingClientRect();
+mouseX=t.clientX-rect.left;mouseY=t.clientY-rect.top;
+const pr=getPRAtPos(mouseX,mouseY);
+if(pr&&pr.id!==undefined){hoveredNode=pr;showTooltip(pr,mouseX,mouseY);addLog(`Touch: ${pr.name}`);}
+e.preventDefault();
+},{passive:false});
+canvas.addEventListener("touchmove",(e)=>{
+const t=e.touches[0];const rect=canvas.getBoundingClientRect();
+mouseX=t.clientX-rect.left;mouseY=t.clientY-rect.top;
+if(dragNode){dragNode._gx=mouseX-dragOff.x;dragNode._gy=mouseY-dragOff.y;}
+e.preventDefault();
+},{passive:false});
+canvas.addEventListener("touchend",()=>{dragNode=null;hoveredNode=null;
+const oldTip=document.querySelector(".tooltip");
+if(oldTip)oldTip.remove();
+});
+const hudData=()=>{
+const open=prs.filter(p=>p.status==="open").length;
+const merged=prs.filter(p=>p.status==="merged").length;
+const chains=prs.filter(p=>p.deps.length>0).length;
+return`<div class="stat"><span class="label">Total</span><span class="value">${prs.length}</span></div>
+<div class="stat"><span class="label">Open</span><span class="value" style="color:#44aa55">${open}</span></div>
+<div class="stat"><span class="label">Merged</span><span class="value" style="color:#4488ff">${merged}</span></div>
+<div class="stat"><span class="label">Chains</span><span class="value">${chains}</span></div>`;
+};
+hud.innerHTML=hudData();
+setInterval(()=>{hud.innerHTML=hudData();},2000);
+document.querySelectorAll("#mode-nav button").forEach(btn=>{
+btn.addEventListener("click",()=>{
+document.querySelectorAll("#mode-nav button").forEach(b=>b.classList.remove("active"));
+btn.classList.add("active");
+const newMode=btn.dataset.mode;
+if(newMode!==currentMode){
+currentMode=newMode;
+addLog(`Switched to ${modeNames[modeNames.indexOf(newMode)]} mode`);
+}
+});
+});
+let touchStartX=0;
+canvas.addEventListener("touchstart",(e)=>{touchStartX=e.touches[0].clientX;},{passive:true});
+canvas.addEventListener("touchend",(e)=>{
+const dx=e.changedTouches[0].clientX-touchStartX;
+if(Math.abs(dx)>60){
+const ci=modeNames.indexOf(currentMode);
+let ni;
+if(dx>0)ni=(ci-1+modeNames.length)%modeNames.length;
+else ni=(ci+1)%modeNames.length;
+currentMode=modeNames[ni];
+document.querySelectorAll("#mode-nav button").forEach(b=>b.classList.remove("active"));
+document.querySelector(`[data-mode="${currentMode}"]`).classList.add("active");
+addLog(`Swiped to ${modeNames[ni]} mode`);
+}
+});
+render();
+addLog("Interactive Canvas ready. Use mouse/touch to explore.");
+addLog("Keyboard: 1=Graph 2=Timeline 3=Radar 4=Pipeline");
+document.addEventListener("keydown",(e)=>{
+const maps={"1":"graph","2":"timeline","3":"radar","4":"pipeline"};
+if(maps[e.key]){
+currentMode=maps[e.key];
+document.querySelectorAll("#mode-nav button").forEach(b=>b.classList.remove("active"));
+document.querySelector(`[data-mode="${currentMode}"]`).classList.add("active");
+addLog(`Key: ${currentMode} mode`);
+}
+});
+}();
+</script>
+</body>
+</html>
